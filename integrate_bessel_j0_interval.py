@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
 
-##########################################################################################################
-# This program calculates rigorous enclosures of definite integrals of products of
-# Bessel functions of the first kind, weighted by r, over the interval [0,1],
-# using the ore_algebra package for D-finite functions.
-##########################################################################################################
-# written 2026/02/08 H.Miyauchi
-##########################################################################################################
+"""
+Run with a Sage-enabled interpreter, e.g.:
+    sage --python integrate_bessel_j0_interval.py [besselzeros.bin path]
+"""
 
 from __future__ import annotations
 
@@ -30,6 +27,9 @@ ORE_ALGEBRA_EPS = 1e-25            # target accuracy for numerical_solution
 ZERO_FINDER_BALL_PRECISION_BITS = 300
 QUADRATURE_SUBINTERVALS = 1_000_000  # fallback quadrature for integral [6]
 # QUADRATURE_SUBINTERVALS = 32
+
+DOUBLE_PRECISION_BITS = 53         # IEEE double mantissa width, for integral [5]
+DOUBLE_EPS = 2.0 ** -52             # matches the double precision used elsewhere
 
 _RECORD_FORMAT = "<dd"  # kv::interval<double>: { double inf; double sup; }
 _RECORD_SIZE = struct.calcsize(_RECORD_FORMAT)
@@ -118,11 +118,6 @@ def times_x_operator(op):
 
 
 def build_product_operator(factor_specs):
-    """
-    factor_specs: list of (n, c, multiplicity), distinct (n, c) pairs.
-    Builds the operator annihilating g(r) = r * prod_i J_{n_i}(c_i r)^{m_i},
-    combining each factor via symmetric_power/symmetric_product.
-    """
     ops = [
         bessel_order2_operator(n, c).symmetric_power(m) if m > 1 else bessel_order2_operator(n, c)
         for n, c, m in factor_specs
@@ -134,7 +129,6 @@ def build_product_operator(factor_specs):
 
 
 def expected_exponent_and_leading_coefficient(factor_specs):
-    """Small-r behaviour of g(r): F(r) = int_0^r g has leading term coeff * r^exponent."""
     exponent = 2 + sum(n * m for n, c, m in factor_specs)
     coefficient = QQ(1)
     for n, c, m in factor_specs:
@@ -143,7 +137,6 @@ def expected_exponent_and_leading_coefficient(factor_specs):
 
 
 def select_analytic_branch(basis, expected_exponent):
-    """Picks the unique log-free local-basis element whose leading power matches."""
     matches = []
     for index, formal_sum in enumerate(basis):
         terms = list(formal_sum)
@@ -159,23 +152,13 @@ def select_analytic_branch(basis, expected_exponent):
 
 
 def find_path_vertices(op):
-    """Real roots of the leading coefficient inside (0, 1) must be explicit path vertices."""
     leading_coefficient = op.leading_coefficient()
     numerator = getattr(leading_coefficient, "numerator", lambda: leading_coefficient)()
     inside = sorted(root for root in numerator.roots(AA, multiplicities=False) if 0 < root < 1)
     return [QQ(0)] + [QQbar(root) for root in inside] + [QQ(1)]
 
 
-def integrate_bessel_product(factor_specs, eps: float):
-    """
-    Rigorously evaluates int_0^1 r * prod_i J_{n_i}(c_i r)^{m_i} dr at
-    the exact rational midpoint of each (lo, hi), then widens the
-    result to cover the whole [lo, hi] range using
-        |d/dc [int_0^1 r^2 * (...) dr]| <= multiplicity / 3
-    (from |J_n| <= 1 and |J_n'| <= 1 for real arguments).
-
-    Returns (result_ball, elapsed_seconds).
-    """
+def integrate_bessel_product(factor_specs, eps: float, ball_precision_bits: int = BALL_PRECISION_BITS):
     t0 = time.perf_counter()
 
     midpoint_specs = [(n, (lo + hi) / 2, m) for n, lo, hi, m in factor_specs]
@@ -195,7 +178,7 @@ def integrate_bessel_product(factor_specs, eps: float):
         raw = raw.real()
 
     correction = sum((QQ(m) / 3) * (hi - lo) for _, lo, hi, m in factor_specs)
-    ball_field = RealBallField(BALL_PRECISION_BITS)
+    ball_field = RealBallField(ball_precision_bits)
     result = ball_field(raw) + ball_field(0).add_error(ball_field(correction))
 
     return result, time.perf_counter() - t0
@@ -223,6 +206,63 @@ def integrate_bessel_product_quadrature(factor_specs, num_subintervals: int, bal
             for _ in range(m):
                 integrand = integrand * factor_value
         total += integrand * piece_width
+
+    return total, time.perf_counter() - t0
+
+def _jet_mul(j1, j2):
+    a0, a1, a2 = j1
+    b0, b1, b2 = j2
+    return (a0 * b0, a0 * b1 + a1 * b0, a0 * b2 + 2 * a1 * b1 + a2 * b0)
+
+
+def _bessel_factor_jet(n: int, c, r, complex_ball_field):
+    x = c * r
+    Jn = complex_ball_field(x).bessel_J(n)
+    Jn_minus = complex_ball_field(x).bessel_J(n - 1) if n >= 1 else -complex_ball_field(x).bessel_J(1)
+    Jn_plus = complex_ball_field(x).bessel_J(n + 1)
+    Jn_prime = (Jn_minus - Jn_plus) / 2
+
+    f = Jn
+    fp = c * Jn_prime
+    fpp = c * c * (-(Jn_prime / x) - (1 - (n * n) / (x * x)) * Jn)
+    return (f, fp, fpp)
+
+
+def integrate_bessel_product_quadrature_order2(factor_specs, num_subintervals: int, ball_prec: int):
+    t0 = time.perf_counter()
+
+    real_ball_field = RealBallField(ball_prec)
+    complex_ball_field = ComplexBallField(ball_prec)
+    nu_balls = [(n, real_ball_field(lo).union(real_ball_field(hi)), m) for n, lo, hi, m in factor_specs]
+
+    h = QQ(1) / num_subintervals
+    total = real_ball_field(0).add_error(real_ball_field(h * h / 2))
+
+    for i in range(1, num_subintervals):
+        a = QQ(i) / num_subintervals
+        b = QQ(i + 1) / num_subintervals
+        mid = (a + b) / 2
+        r_mid = real_ball_field(mid)
+        r_range = real_ball_field(a).union(real_ball_field(b))
+
+        product_jet_mid = (complex_ball_field(1), complex_ball_field(0), complex_ball_field(0))
+        for n, nu_ball, m in nu_balls:
+            factor_jet = _bessel_factor_jet(n, nu_ball, r_mid, complex_ball_field)
+            for _ in range(m):
+                product_jet_mid = _jet_mul(product_jet_mid, factor_jet)
+        g_mid = mid * product_jet_mid[0]
+
+        product_jet_range = (complex_ball_field(1), complex_ball_field(0), complex_ball_field(0))
+        for n, nu_ball, m in nu_balls:
+            factor_jet = _bessel_factor_jet(n, nu_ball, r_range, complex_ball_field)
+            for _ in range(m):
+                product_jet_range = _jet_mul(product_jet_range, factor_jet)
+        # g = r * q  =>  g'' = 2*q' + r*q''
+        g_second_bound = (2 * product_jet_range[1] + r_range * product_jet_range[2]).abs().upper()
+
+        piece = real_ball_field(g_mid.real()) * h
+        piece = piece.add_error(real_ball_field(g_second_bound) * h ** 3 / 24)
+        total += piece
 
     return total, time.perf_counter() - t0
 
@@ -261,13 +301,19 @@ def main() -> int:
     print(f"zero-finding time = {zero_finding_time:.6f} [s]")
     print(f"ore_algebra params: eps={ORE_ALGEBRA_EPS}")
 
-    def run(index: int, label: str, factor_specs, use_quadrature: bool = False):
-        if use_quadrature:
+    def run(index: int, label: str, factor_specs, use_quadrature: bool = False,
+            use_quadrature_order2: bool = False,
+            eps: float = ORE_ALGEBRA_EPS, ball_precision_bits: int = BALL_PRECISION_BITS):
+        if use_quadrature_order2:
+            result, elapsed = integrate_bessel_product_quadrature_order2(
+                factor_specs, QUADRATURE_SUBINTERVALS, ball_precision_bits
+            )
+        elif use_quadrature:
             result, elapsed = integrate_bessel_product_quadrature(
-                factor_specs, QUADRATURE_SUBINTERVALS, BALL_PRECISION_BITS
+                factor_specs, QUADRATURE_SUBINTERVALS, ball_precision_bits
             )
         else:
-            result, elapsed = integrate_bessel_product(factor_specs, ORE_ALGEBRA_EPS)
+            result, elapsed = integrate_bessel_product(factor_specs, eps, ball_precision_bits)
         print(f"[{index}] {label} = {result}")
         print(f"[{index}] time = {elapsed:.6f} [s]")
 
@@ -287,15 +333,15 @@ def main() -> int:
         5,
         "Integral of J8(nu_{8,1} r) * J9(nu_{9,1} r) * J10(nu_{10,1} r) * r on [0,1]",
         [(8, *nu81, 1), (9, *nu91, 1), (10, *nu101, 1)],
+        eps=DOUBLE_EPS,
+        ball_precision_bits=DOUBLE_PRECISION_BITS,
     )
 
-    # 4 distinct factors -> the combined operator's apparent singularities
-    # make certified continuation impractically slow; use quadrature instead.
     run(
         6,
         "Integral of J0(nu_{0,1} r) * J1(nu_{1,1} r) * J2(nu_{2,1} r) * J3(nu_{3,1} r) * r on [0,1]",
         [(0, *nu01, 1), (1, *nu11, 1), (2, *nu21, 1), (3, *nu31, 1)],
-        use_quadrature=True,
+        use_quadrature_order2=True,
     )
 
     run(
